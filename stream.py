@@ -13,6 +13,7 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Generator, Iterator, NamedTuple
 
@@ -192,6 +193,7 @@ class _TurnUsage(NamedTuple):
     input_tokens: int
     output_tokens: int
     cache_read_tokens: int
+    thinking_tokens: int = 0
 
     @property
     def prompt_tokens(self) -> int:
@@ -206,6 +208,7 @@ class _TurnUsage(NamedTuple):
             completion_tokens=self.output_tokens,
             total_tokens=self.prompt_tokens + self.output_tokens,
             prompt_tokens_details=SimpleNamespace(cached_tokens=self.cache_read_tokens),
+            completion_tokens_details=SimpleNamespace(reasoning_tokens=self.thinking_tokens),
         )
 
 
@@ -257,6 +260,7 @@ def _delta_worker_usage(usage_data: dict[str, Any], baseline: dict[str, int]) ->
         input_tokens=_counter_delta(usage_data, baseline, "input_tokens"),
         output_tokens=_counter_delta(usage_data, baseline, "output_tokens"),
         cache_read_tokens=_counter_delta(usage_data, baseline, "cache_read_tokens"),
+        thinking_tokens=_counter_delta(usage_data, baseline, "thinking_tokens"),
     )
 
 
@@ -809,6 +813,7 @@ class AntigravityStream(Iterator[Any]):
         *,
         content: str | None = None,
         tool_calls: list[Any] | None = None,
+        reasoning: str | None = None,
         finish_reason: str | None = None,
     ) -> Any:
         if content:
@@ -831,8 +836,8 @@ class AntigravityStream(Iterator[Any]):
             role="assistant",
             content=content,
             tool_calls=tool_calls,
-            reasoning=None,
-            reasoning_content=None,
+            reasoning=reasoning,
+            reasoning_content=reasoning,
         )
         choice = SimpleNamespace(
             index=0,
@@ -845,6 +850,98 @@ class AntigravityStream(Iterator[Any]):
             model=self.model,
             usage=None,
         )
+
+    def _effective_conversation_id(self) -> str:
+        cid = (self.conversation_id or "").strip()
+        if not cid and self.is_worker and self.client is not None:
+            worker_cid = getattr(self.client, "_worker_conversation_id", "")
+            if isinstance(worker_cid, str):
+                cid = worker_cid.strip()
+        return cid
+
+    def _transcript_path(self) -> Path | None:
+        cid = self._effective_conversation_id()
+        if not cid or ":" in cid or os.sep in cid or (os.altsep and os.altsep in cid) or cid in (".", ".."):
+            return None
+        gemini_dir = getattr(self.client, "_isolated_gemini_dir", None)
+        if not gemini_dir:
+            return None
+        # _isolated_gemini_dir is already <isolated_home>/.gemini/antigravity-cli.
+        return (
+            Path(gemini_dir)
+            / "brain"
+            / cid
+            / ".system_generated"
+            / "logs"
+            / "transcript.jsonl"
+        )
+
+    def _current_transcript_size(self) -> int:
+        path = self._transcript_path()
+        if path is None:
+            return 0
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+
+    def _read_transcript_thinking(
+        self,
+        *,
+        step_indices: set[int],
+        min_offset: int = 0,
+        allow_unindexed: bool = False,
+    ) -> str:
+        # agy stream-json omits thinking deltas on stdout, but flushes each
+        # PLANNER_RESPONSE thinking summary to transcript.jsonl before DONE.
+        if not step_indices and not allow_unindexed:
+            return ""
+        path = self._transcript_path()
+        if path is None:
+            return ""
+        try:
+            size = path.stat().st_size
+            offset = min_offset if 0 < min_offset <= size else 0
+        except OSError:
+            return ""
+
+        def _scan(start_offset: int) -> tuple[list[str], set[int]]:
+            found: list[str] = []
+            seen_steps: set[int] = set()
+            try:
+                with path.open("rb") as fh:
+                    if start_offset:
+                        fh.seek(start_offset)
+                    for raw_line in fh:
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if not line.startswith("{"):
+                            continue
+                        try:
+                            obj = json.loads(line)
+                        except ValueError:
+                            continue
+                        if obj.get("type") != "PLANNER_RESPONSE":
+                            continue
+                        if step_indices:
+                            step_idx = obj.get("step_index")
+                            if not isinstance(step_idx, int) or isinstance(step_idx, bool) or step_idx not in step_indices:
+                                continue
+                            seen_steps.add(step_idx)
+                        thinking = obj.get("thinking")
+                        if isinstance(thinking, str):
+                            cleaned = thinking.strip()
+                            if cleaned and (not found or found[-1] != cleaned):
+                                found.append(cleaned)
+            except OSError:
+                return [], set()
+            return found, seen_steps
+
+        parts, seen_steps = _scan(offset)
+        # client.py sends the turn prompt before stream iteration reads min_offset;
+        # if agy already flushed any of this turn's step_indices, retry from 0.
+        if offset > 0 and step_indices and not step_indices.issubset(seen_steps):
+            parts, _ = _scan(0)
+        return "\n\n".join(parts)
 
     def _usage_totals(self, usage_data: dict[str, Any]) -> _TurnUsage:
         """Get per-turn agy buckets before translating to Chat Completions."""
@@ -1167,6 +1264,10 @@ class AntigravityStream(Iterator[Any]):
         hallucinated_tool_result = False
         hallucination_tail = ""
         success = False
+        saw_stream_thinking = False
+        agent_step_indices: set[int] = set()
+        transcript_start_offset = self._current_transcript_size()
+        transcript_offset_known = bool(self._effective_conversation_id()) or not self.is_worker
 
         def _saw_hallucinated_tool_result(text: str) -> bool:
             nonlocal hallucination_tail
@@ -1333,6 +1434,14 @@ class AntigravityStream(Iterator[Any]):
                         # yielded; only native tool steps need a verdict.
                         self._check_priming_step(step)
                         continue
+                    if step.get("step_type") == "agent_response":
+                        step_idx = step.get("step_index")
+                        if isinstance(step_idx, int) and not isinstance(step_idx, bool):
+                            agent_step_indices.add(step_idx)
+                    thinking_delta = step.get("thinking_delta")
+                    if isinstance(thinking_delta, str) and thinking_delta:
+                        saw_stream_thinking = True
+                        yield self._make_chunk(reasoning=thinking_delta)
                     if step.get("step_type") == "tool":
                         tool_name = str(step.get("tool_name") or "")
                         if self._is_permitted_native_media_step(
@@ -1494,6 +1603,8 @@ class AntigravityStream(Iterator[Any]):
                         self.conversation_id = res.get("conversation_id", "")
                     if self._pending_segments:
                         self._finish_priming_turn(res)
+                        transcript_start_offset = self._current_transcript_size()
+                        transcript_offset_known = True
                         # Each part is its own model call: the read budget
                         # restarts with it, as it would for separate turns.
                         deadline = time.monotonic() + self.timeout
@@ -1897,6 +2008,15 @@ class AntigravityStream(Iterator[Any]):
                     sample_key=self.delivery_sample_key,
                 )
 
+            if success and not neutralized_tool_step and not hallucinated_tool_result and not saw_stream_thinking:
+                thinking_text = self._read_transcript_thinking(
+                    step_indices=agent_step_indices,
+                    min_offset=transcript_start_offset,
+                    allow_unindexed=transcript_offset_known,
+                )
+                if thinking_text:
+                    yield self._make_chunk(reasoning=thinking_text)
+
             yield self._make_chunk(finish_reason=finish_reason)
 
             yield SimpleNamespace(
@@ -1966,6 +2086,7 @@ def collect_stream_completion(stream: AntigravityStream) -> Any:
     conversation_id = ""
     model = stream.model
     content_parts: list[str] = []
+    reasoning_parts: list[str] = []
     tool_calls: list[Any] = []
     finish_reason: str | None = None
     usage: Any = None
@@ -1985,6 +2106,9 @@ def collect_stream_completion(stream: AntigravityStream) -> Any:
             if delta:
                 if getattr(delta, "content", None):
                     content_parts.append(delta.content)
+                delta_reasoning = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
+                if delta_reasoning:
+                    reasoning_parts.append(delta_reasoning)
                 if getattr(delta, "tool_calls", None):
                     for tc in delta.tool_calls:
                         tool_calls.append(
@@ -1999,6 +2123,7 @@ def collect_stream_completion(stream: AntigravityStream) -> Any:
                         )
 
     full_content = "".join(content_parts).strip() or None
+    full_reasoning = "".join(reasoning_parts).strip() or None
 
     # Fallback tool call extraction if tools weren't pre-configured in stream
     if not tool_calls and full_content and "<tool_call>" in full_content:
@@ -2023,8 +2148,8 @@ def collect_stream_completion(stream: AntigravityStream) -> Any:
         role="assistant",
         content=full_content,
         tool_calls=tool_calls if tool_calls else None,
-        reasoning=None,
-        reasoning_content=None,
+        reasoning=full_reasoning,
+        reasoning_content=full_reasoning,
         reasoning_details=None,
     )
     choice = SimpleNamespace(
@@ -2038,6 +2163,7 @@ def collect_stream_completion(stream: AntigravityStream) -> Any:
             completion_tokens=0,
             total_tokens=0,
             prompt_tokens_details=SimpleNamespace(cached_tokens=0),
+            completion_tokens_details=SimpleNamespace(reasoning_tokens=0),
         )
 
     return _AwaitableCompletion(
