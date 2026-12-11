@@ -697,14 +697,14 @@ class AntigravityPluginTests(unittest.TestCase):
         self.assertEqual(client._resolve_model_and_effort("claude-sonnet-4-6", "medium"), ("claude-sonnet-4-6", None))
         self.assertEqual(client._resolve_model_and_effort("claude-opus-4-6-thinking", "high"), ("claude-opus-4-6-thinking", None))
 
-        # Phantom/legacy 5-5 requests alias safely to 4-6 without --effort.
-        # Pin an empty catalogue: this assertion is about the built-in alias
-        # map, but an unpinned cache would load the host's live `agy models`
-        # (where a 5-5 entry makes the family matcher win over the alias).
+        # Built-in fallback table keeps current Claude 5.5 and Gemini 4 Neon/Carbon
+        # models with their real effort levels instead of downgrading to 4.6.
         with patch("models._catalog_cache", None), \
                 patch("models.load_catalog", return_value={}):
-            self.assertEqual(client._resolve_model_and_effort("claude-sonnet-5-5", "low"), ("claude-sonnet-4-6", None))
-            self.assertEqual(client._resolve_model_and_effort("claude-opus-5-5", "high"), ("claude-opus-4-6-thinking", None))
+            self.assertEqual(client._resolve_model_and_effort("claude-sonnet-5-5", "low"), ("claude-sonnet-5-5-low", "low"))
+            self.assertEqual(client._resolve_model_and_effort("claude-opus-5-5", "high"), ("claude-opus-5-5-high", "high"))
+            self.assertEqual(client._resolve_model_and_effort("gemini-4-neon", "xhigh"), ("gemini-4-neon-xhigh", "xhigh"))
+            self.assertEqual(client._resolve_model_and_effort("gemini-4-carbon", "high"), ("gemini-4-carbon-high", "high"))
 
         # Aliases dynamically resolve against available catalog (5.5 with effort vs 4.6 without effort)
         catalog_5_5 = {
@@ -749,7 +749,8 @@ class AntigravityPluginTests(unittest.TestCase):
         )
         self.assertEqual(profile.supported_reasoning_efforts("claude-sonnet-4-6"), ())
         self.assertEqual(profile.supported_reasoning_efforts("claude-opus-4-6-thinking"), ())
-        self.assertEqual(profile.supported_reasoning_efforts("claude-sonnet-5-5"), ())
+        self.assertEqual(profile.supported_reasoning_efforts("claude-sonnet-5-5"), ("low", "medium", "high"))
+        self.assertEqual(profile.supported_reasoning_efforts("gemini-4-neon"), ("low", "medium", "high", "xhigh"))
         self.assertEqual(profile.supported_reasoning_efforts("gpt-oss-120b-medium"), ("medium",))
         # Aliases resolve to the model they stand for in the catalog.
         self.assertEqual(profile.supported_reasoning_efforts("pro"), ("low", "high"))
@@ -1101,7 +1102,7 @@ class AntigravityPluginTests(unittest.TestCase):
         import models
 
         listed = SimpleNamespace(
-            stdout="gemini-4-neon-low\ngemini-4-neon-high\n", returncode=0
+            stdout="gemini-5-xenon-low\ngemini-5-xenon-high\n", returncode=0
         )
         warm = (
             time.monotonic() + models._CATALOG_TTL_SECONDS,
@@ -1112,13 +1113,13 @@ class AntigravityPluginTests(unittest.TestCase):
                 patch("process.resolve_agy_command", return_value="agy"), \
                 patch("models.subprocess.run", return_value=listed) as run:
             self.assertEqual(
-                models.resolve_model_and_effort("gemini-4-neon", "low"),
-                ("gemini-4-neon-low", "low"),
+                models.resolve_model_and_effort("gemini-5-xenon", "low"),
+                ("gemini-5-xenon-low", "low"),
             )
             # The snapshot is fresh now: a second lookup spawns nothing.
             self.assertEqual(
-                models.resolve_model_and_effort("gemini-4-neon", "high"),
-                ("gemini-4-neon-high", "high"),
+                models.resolve_model_and_effort("gemini-5-xenon", "high"),
+                ("gemini-5-xenon-high", "high"),
             )
         self.assertEqual(run.call_count, 1)
 

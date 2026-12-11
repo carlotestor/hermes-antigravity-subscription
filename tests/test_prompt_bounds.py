@@ -18,13 +18,13 @@ class PendingUserRequestTests(unittest.TestCase):
     def test_short_request_stays_verbatim(self):
         short = "Check why nginx returned 502 and summarize the fix."
         section = agy_prompt._pending_user_request_section(short)
-        self.assertIn(f"User:\n{short}\n\n", section)
+        self.assertIn(f"Active user request: {short}\n", section)
         self.assertNotIn("already in conversation above", section)
 
     def test_oversized_request_preserves_the_instruction_in_the_middle(self):
         big = "A" * 1500 + "\nFix the TypeError in report.py.\n" + "Z" * 1500
         section = agy_prompt._pending_user_request_section(big)
-        self.assertIn(f"User:\n{big}\n\n", section)
+        self.assertIn(f"Active user request: {big}\n", section)
         delta = agy_prompt._format_delta_prompt(
             [{"role": "tool", "tool_call_id": "c_log", "content": "log checked"}],
             pending_user_text=big,

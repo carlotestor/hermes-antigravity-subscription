@@ -205,6 +205,17 @@ class MediaPromptAssemblyTests(_TempCacheTestCase):
         self.assertIn("MEDIA VIEWING PROTOCOL", out)
         self.assertRegex(out, r"\[Image\]\([^\)]+\)")
 
+    def test_delta_prompt_plain_tool_prose_does_not_false_trigger_protocol(self):
+        messages = [
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": "Docs example: [Image](/abs/path) and [Image](/docs/example.png).",
+            }
+        ]
+        out = agy_prompt._format_delta_prompt(messages, media_sink=set())
+        self.assertNotIn("MEDIA VIEWING PROTOCOL", out)
+
 
 class LazyModelCapabilitiesTests(unittest.TestCase):
     """The dynamic ``model_capabilities`` declaration behind native routing."""

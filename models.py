@@ -21,8 +21,12 @@ logger = logging.getLogger(__name__)
 # resolve without spawning a process, and covers the case where `agy models`
 # fails. An empty tuple means "bare name, no --effort".
 _KNOWN_EFFORTS: dict[str, tuple[str, ...]] = {
-    # agy 1.5.16 lists -xhigh and accepts `--effort xhigh` for it.
+    # Current Gemini 4 and Claude 5.5 models from `agy models`.
+    "gemini-4-neon": ("low", "medium", "high", "xhigh"),
+    "gemini-4-carbon": ("low", "medium", "high"),
     "gemini-4-hydrogen": ("low", "medium", "high", "xhigh"),
+    "claude-opus-5-5": ("low", "medium", "high"),
+    "claude-sonnet-5-5": ("low", "medium", "high"),
     "gemini-3.8-flash": ("low", "medium", "high"),
     "gemini-3.7-flash": ("low", "medium", "high"),
     "gemini-3.6-flash": ("low", "medium", "high"),
@@ -83,10 +87,8 @@ _MODEL_ALIASES = {
     "gemini-3.1": "gemini-3.1-pro",
     "sonnet": "claude-sonnet-4-6",
     "claude-sonnet": "claude-sonnet-4-6",
-    "claude-sonnet-5-5": "claude-sonnet-4-6",
     "opus": "claude-opus-4-6-thinking",
     "claude-opus": "claude-opus-4-6-thinking",
-    "claude-opus-5-5": "claude-opus-4-6-thinking",
 }
 
 # Effort suffixes agy appends to a base model id. `-xhigh` is a level of its

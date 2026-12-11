@@ -53,12 +53,12 @@ class TestToolLoopKeepsUserRequest(unittest.TestCase):
         self.assertIn(QUESTION, prompt)
         # The request is the newest text the model reads, after the tool output.
         self.assertGreater(prompt.rindex(QUESTION), prompt.index("supply.db 108K"))
-        self.assertIn("Do NOT repeat earlier reports", prompt)
+        self.assertIn("do not repeat earlier reports", prompt.lower())
 
     def test_delta_tool_prompt_without_pending_text_is_backward_compatible(self):
         delta = _history_with_tool_loop()[-2:]
         prompt = _format_delta_prompt(delta)
-        self.assertNotIn("USER REQUEST THIS TOOL LOOP IS SERVING", prompt)
+        self.assertNotIn("Active user request:", prompt)
         self.assertIn("Continue the conversation from the latest tool result.", prompt)
 
     def test_full_tool_prompt_restates_pending_request_at_tail(self):
@@ -82,7 +82,7 @@ class TestToolLoopKeepsUserRequest(unittest.TestCase):
     def test_user_turn_prompt_is_unchanged(self):
         history = _history_with_tool_loop()[:4]
         prompt = _format_delta_prompt(history[-1:], pending_user_text=QUESTION)
-        self.assertNotIn("USER REQUEST THIS TOOL LOOP IS SERVING", prompt)
+        self.assertNotIn("Active user request:", prompt)
         self.assertEqual(prompt.count(QUESTION), 1)
 
     def test_compaction_summary_is_not_restated(self):

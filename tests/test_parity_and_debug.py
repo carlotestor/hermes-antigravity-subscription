@@ -155,7 +155,7 @@ class TestLatestUserRequestParity(unittest.TestCase):
         self.assertNotIn(EXPECTED_INSTRUCTION_SUBSTRING, delta_prompt)
         self.assertIn("Tool Result (call_abc):\nTool output 123", delta_prompt)
         self.assertIn("Continue the conversation from the latest tool result.", delta_prompt)
-        self.assertIn("REMINDER: You are in HEADLESS INFERENCE MODE.", delta_prompt)
+        self.assertIn("<tool_call>", delta_prompt)
 
     def test_delta_prompt_other_role_unchanged(self):
         other_messages = [

@@ -610,9 +610,16 @@ _MEDIA_VIEWING_SECTION = (
 )
 
 
-def _apply_media_viewing_protocol(sections: list[str]) -> list[str]:
-    """Insert the media viewing section when the assembled prompt carries a reference."""
-    if not any(_MEDIA_REF_RE.search(section) for section in sections):
+def _has_real_media_ref(text: str) -> bool:
+    """True when *text* carries a media markdown ref whose path has an allowed media extension."""
+    return any(_local_media_kind(m.group(1)) is not None for m in _MEDIA_REF_RE.finditer(text))
+
+
+def _apply_media_viewing_protocol(sections: list[str], *, has_media: Optional[bool] = None) -> list[str]:
+    """Insert the media viewing section only when the turn actually carries media attachments."""
+    if has_media is False:
+        return sections
+    if has_media is None and not any(_has_real_media_ref(section) for section in sections):
         return sections
     insert_at = 0
     for index, section in enumerate(sections):
@@ -1106,7 +1113,7 @@ def _latest_user_text(messages: Sequence[Any]) -> str:
 
 
 def _pending_user_request_section(user_text: str) -> str:
-    """Restate the user request that the current tool loop is serving.
+    """Restate the user request that the current tool loop is serving concisely.
 
     A compaction summary passed here is reduced to its live ask.
     """
@@ -1114,10 +1121,8 @@ def _pending_user_request_section(user_text: str) -> str:
     if not user_text:
         return ""
     return (
-        f"### USER REQUEST THIS TOOL LOOP IS SERVING:\nUser:\n{user_text}\n\n"
-        "INSTRUCTION: Use the tool results only to answer THIS request. "
-        "When you have enough information, answer it directly and specifically. "
-        "Do NOT repeat earlier reports or summaries from the transcript unless this request asks for them."
+        f"Active user request: {user_text}\n"
+        "Answer this request directly; do not repeat earlier reports."
     )
 
 
@@ -1833,9 +1838,20 @@ def _render_delta_prompt(
         prior_messages = valid_messages
 
     parts: list[str] = []
+    has_media = False
     for msg in prior_messages:
         role = str(msg.get("role") or "").strip().lower()
-        rendered_content = _render_message_content(msg.get("content"), media_sink)
+        raw_content = msg.get("content")
+        sink_before = len(media_sink) if media_sink is not None else 0
+        rendered_content = _render_message_content(raw_content, media_sink)
+        sink_grew = media_sink is not None and len(media_sink) > sink_before
+        if role == "tool":
+            # Plain string tool outputs (e.g. read_file/patch diffs) never trigger media viewing
+            # unless a media attachment was actually materialized into media_sink.
+            if sink_grew or (isinstance(raw_content, list) and _has_real_media_ref(rendered_content)):
+                has_media = True
+        elif sink_grew or _has_real_media_ref(rendered_content):
+            has_media = True
         if role == "tool":
             tool_id = str(msg.get("tool_call_id") or msg.get("name") or "tool").strip()
             if len(rendered_content) > tool_chars_cap:
@@ -1878,10 +1894,7 @@ def _render_delta_prompt(
 
     if last_role == "tool":
         parts.append(
-            "Continue the conversation from the latest tool result. "
-            "REMINDER: You are in HEADLESS INFERENCE MODE. Native function-calling and native tools are disabled. "
-            "If you need to call a tool, emit ONLY <tool_call>{...}</tool_call> blocks in plain text with valid JSON and a JSON object for 'arguments'. "
-            "Never invoke native tools or emit native functionCall blocks."
+            "Continue the conversation from the latest tool result. Emit <tool_call>{...}</tool_call> if more tools are needed, or answer the user."
         )
         if pending_user_text:
             parts.append(_pending_user_request_section(pending_user_text))
@@ -1890,13 +1903,16 @@ def _render_delta_prompt(
             user_text = pending_user_text or _latest_user_text(valid_messages)
             section = _latest_user_request_section(user_text, restate=True)
         else:
+            sink_before = len(media_sink) if media_sink is not None else 0
             user_text = _render_message_content(last_msg.get("content"), media_sink)
+            if (media_sink is not None and len(media_sink) > sink_before) or _has_real_media_ref(user_text):
+                has_media = True
             section = _latest_user_request_section(user_text, restate=False)
         if section:
             parts.append(section)
     else:
         parts.append("Continue the conversation from the latest message above.")
-    return "\n\n".join(s.strip() for s in _apply_media_viewing_protocol(parts) if s and s.strip())
+    return "\n\n".join(s.strip() for s in _apply_media_viewing_protocol(parts, has_media=has_media) if s and s.strip())
 
 
 def media_reference_paths(messages: Any, media_sink: Optional[set] = None) -> set[str]:

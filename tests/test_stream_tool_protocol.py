@@ -691,7 +691,7 @@ def test_prompt_and_history_use_plain_json_object_arguments():
     expected_obj = r'"arguments": {"command": "echo \"hi\""}'
     assert expected_obj in full_prompt
     assert expected_obj in delta_prompt
-    assert "JSON object for 'arguments'" in delta_prompt
+    assert "<tool_call>{...}</tool_call>" in delta_prompt
 
 
 def test_parse_tool_block_accepts_object_arguments_and_repairs_invalid_escapes():
